@@ -13,9 +13,27 @@ ANSI_ESCAPE = re.compile(
     r"(?:\x1B[@-Z\\-_]|[\x80-\x9A\x9C-\x9F]|(?:\x1B\[|\x9B)[0-?]*[ -/]*[@-~])"
 )
 
+# Device text is untrusted: everything a terminal could act on except SGR
+# color (ESC [ <digits/;> m), plain newlines and tabs.
+_UNSAFE_TERMINAL_CONTROLS = re.compile(
+    # OSC, DCS, SOS, PM and APC strings, including their payload
+    r"(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
+    # CSI sequences other than SGR, and C1 CSI
+    r"|(?:\x1b\[(?![0-9;]*m)|\x9b)[0-?]*[ -/]*[@-~]?"
+    # Any other escape sequence, or a lone ESC
+    r"|\x1b(?!\[[0-9;]*m)[ -/]*[0-~]?"
+    # Remaining C0 (except tab and newline), DEL and C1 controls
+    r"|[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]"
+)
+
 # ANSI reset sequences
 ANSI_RESET_CODES = ("\033[0m", "\x1b[0m")
 ANSI_RESET = "\033[0m"
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Remove every terminal control from ``text`` except SGR color sequences."""
+    return _UNSAFE_TERMINAL_CONTROLS.sub("", text)
 
 
 def _extract_prefix_and_color(line: str, strip_ansi: bool) -> tuple[str, str]:
@@ -99,7 +117,7 @@ class LogParser:
 
         """
         # Strip any trailing newline if present
-        line = line.rstrip("\n\r")
+        line = sanitize_terminal_text(line.rstrip("\n\r"))
 
         # Strip ANSI escapes if requested
         if self.strip_ansi_escapes:
@@ -193,6 +211,7 @@ def parse_log_message(
         For multi-line logs, returns a list.
 
     """
+    text = sanitize_terminal_text(text)
     if strip_ansi_escapes:
         text = ANSI_ESCAPE.sub("", text)
 

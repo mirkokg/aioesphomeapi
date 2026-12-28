@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import re
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -11,13 +12,18 @@ import pytest
 from aioesphomeapi.api_pb2 import SubscribeLogsResponse  # type: ignore[attr-defined]
 from aioesphomeapi.log_reader import main
 
+from .common import assert_only_sgr_controls, with_terminal_controls
 
-async def _run_main(argv: list[str], log_message: bytes = b"hello") -> dict[str, Any]:
+
+async def _run_main(
+    argv: list[str], log_message: bytes = b"hello", *, real_parser: bool = False
+) -> dict[str, Any]:
     """Drive log_reader.main once with a single fake log message and return captures.
 
     Returns a dict with the kwargs captured from async_run, the args/kwargs
     captured from APIClient, the kwargs captured from parse_log_message, and
-    the parse_log_message call args (text, timestamp).
+    the parse_log_message call args (text, timestamp). With ``real_parser``
+    the message is formatted and printed by the real parse_log_message.
     """
     parse_kwargs: dict[str, Any] = {}
     parse_args: dict[str, Any] = {}
@@ -49,7 +55,13 @@ async def _run_main(argv: list[str], log_message: bytes = b"hello") -> dict[str,
     with (
         patch("aioesphomeapi.log_reader.APIClient", side_effect=fake_client),
         patch("aioesphomeapi.log_reader.async_run", side_effect=fake_async_run),
-        patch("aioesphomeapi.log_reader.parse_log_message", side_effect=fake_parse),
+        (
+            nullcontext()
+            if real_parser
+            else patch(
+                "aioesphomeapi.log_reader.parse_log_message", side_effect=fake_parse
+            )
+        ),
         patch("asyncio.Event") as mock_event_cls,
     ):
         mock_event_cls.return_value.wait = fake_event_wait
@@ -154,3 +166,18 @@ async def test_on_log_timestamp_format() -> None:
     ts = captures["parse_args"]["timestamp"]
     assert isinstance(ts, str)
     assert re.fullmatch(r"\[\d{2}:\d{2}:\d{2}\.\d{3}\]", ts), ts
+
+
+async def test_on_log_prints_device_log_without_terminal_controls(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """By default a device log is printed with only its SGR colors kept."""
+    message = with_terminal_controls(
+        "\x1b[0;32m[I][app:100]: boot complete ", " visible tail\x1b[0m"
+    )
+    await _run_main(["192.0.2.5"], log_message=message.encode(), real_parser=True)
+    printed = capsys.readouterr().out
+    assert "boot complete" in printed
+    assert "visible tail" in printed
+    assert "\x1b[0;32m" in printed
+    assert_only_sgr_controls(printed)
