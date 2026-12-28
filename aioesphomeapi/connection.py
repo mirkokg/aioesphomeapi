@@ -746,19 +746,22 @@ class APIConnection:
         # expected_name by appending non-printable bytes that the sanitizer
         # would strip; only the value used for logs and for later self-
         # storage gets sanitized + length-capped. Same pattern as
-        # _frame_helper/noise.py::_handle_hello.
-        if received_name_raw := resp.name:
+        # _frame_helper/noise.py::_handle_hello. An empty name never matches,
+        # otherwise a peer could bypass the pin by omitting it.
+        received_name_raw = resp.name
+        if expected_name is not None and received_name_raw != expected_name:
             received_name = safe_label_str(received_name_raw, MAX_NAME_LEN)
-            if expected_name is not None and received_name_raw != expected_name:
-                msg = (
-                    f"Expected '{expected_name}' but server sent "
-                    f"a different name: '{received_name}'"
-                )
-                raise BadNameAPIError(
-                    msg,
-                    received_name,
-                )
+            msg = (
+                f"Expected '{expected_name}' but server sent "
+                f"a different name: '{received_name}'"
+            )
+            raise BadNameAPIError(
+                msg,
+                received_name,
+            )
 
+        if received_name_raw:
+            received_name = safe_label_str(received_name_raw, MAX_NAME_LEN)
             self.received_name = received_name
             self.set_log_name(self.received_name)
 

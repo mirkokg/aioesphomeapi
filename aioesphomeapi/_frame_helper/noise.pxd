@@ -67,9 +67,7 @@ cdef class APINoiseFrameHelper(APIFrameHelper):
         chosen_proto=char,
         server_name_i=int,
         mac_address_i=int,
-        mac_address=str,
         mac_address_raw=str,
-        server_name=str,
         server_name_raw=str,
     )
     cdef void _handle_hello(self, bytes server_hello) except *

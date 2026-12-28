@@ -227,6 +227,10 @@ class APINoiseFrameHelper(APIFrameHelper):
         # Check name matches expected name (for noise sessions, this is done
         # during hello phase before a connection is set up)
         # Server name is encoded as a string followed by a zero byte after the chosen proto byte
+        # A missing field never matches an expected value, otherwise a peer
+        # could bypass the pins by omitting the extension.
+        server_name_raw = None
+        mac_address_raw = None
         server_name_i = server_hello.find(b"\0", 1)
         if server_name_i != -1:
             # server name found, this extension was added in 2022.2.
@@ -235,20 +239,7 @@ class APINoiseFrameHelper(APIFrameHelper):
             # sanitizer would strip; only the value used for logs and for
             # later self-storage gets sanitized + length-capped.
             server_name_raw = server_hello[1:server_name_i].decode("utf-8", "replace")
-            server_name = safe_label_str(server_name_raw, _MAX_NAME_LEN)
-            self._server_name = server_name
-
-            if (
-                self._expected_name is not None
-                and self._expected_name != server_name_raw
-            ):
-                self._handle_error_and_close(
-                    BadNameAPIError(
-                        f"{self._log_name}: Server sent a different name '{server_name}'",
-                        server_name,
-                    )
-                )
-                return
+            self._server_name = safe_label_str(server_name_raw, _MAX_NAME_LEN)
 
             mac_address_i = server_hello.find(b"\0", server_name_i + 1)
             if mac_address_i != -1:
@@ -257,20 +248,26 @@ class APINoiseFrameHelper(APIFrameHelper):
                 mac_address_raw = server_hello[
                     server_name_i + 1 : mac_address_i
                 ].decode("utf-8", "replace")
-                mac_address = safe_label_str(mac_address_raw, _MAX_MAC_LEN)
-                self._server_mac = mac_address
-                if (
-                    self._expected_mac is not None
-                    and self._expected_mac != mac_address_raw
-                ):
-                    self._handle_error_and_close(
-                        BadMACAddressAPIError(
-                            f"{self._log_name}: Server sent a different mac '{mac_address}'",
-                            server_name,
-                            mac_address,
-                        )
-                    )
-                    return
+                self._server_mac = safe_label_str(mac_address_raw, _MAX_MAC_LEN)
+
+        if self._expected_name is not None and self._expected_name != server_name_raw:
+            self._handle_error_and_close(
+                BadNameAPIError(
+                    f"{self._log_name}: Server sent a different name '{self._server_name}'",
+                    self._server_name,
+                )
+            )
+            return
+
+        if self._expected_mac is not None and self._expected_mac != mac_address_raw:
+            self._handle_error_and_close(
+                BadMACAddressAPIError(
+                    f"{self._log_name}: Server sent a different mac '{self._server_mac}'",
+                    self._server_name,
+                    self._server_mac,
+                )
+            )
+            return
 
         self._state = NOISE_STATE_HANDSHAKE
 
