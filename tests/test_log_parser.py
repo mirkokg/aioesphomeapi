@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+
 from aioesphomeapi.log_parser import LogParser, parse_log_message
+
+from .common import assert_only_sgr_controls, with_terminal_controls
 
 
 def test_single_line_no_color() -> None:
@@ -804,3 +808,58 @@ def test_logparser_multiple_parsers_independent() -> None:
     line4 = "  Details for app"
     result4 = parser2.parse_line(line4, timestamp)
     assert result4 == "[08:00:00.000][I][app:002]:   Details for app"
+
+
+@pytest.mark.parametrize("strip_ansi_escapes", [False, True])
+def test_parse_log_message_drops_terminal_controls(strip_ansi_escapes: bool) -> None:
+    """Only SGR color survives in single-line and multi-line messages."""
+    timestamp = "[08:00:00.000]"
+    single = with_terminal_controls(
+        "\x1b[0;32m[I][app:100]: boot complete ", " visible tail\x1b[0m"
+    )
+    multiline = "\n".join(
+        (
+            "\x1b[0;32m[I][app:100]: boot complete\x1b[0m",
+            with_terminal_controls("  detail ", " visible tail"),
+            with_terminal_controls("[W][sensor:002]: again ", " still logged"),
+        )
+    )
+    for text in (single, multiline):
+        output = "\n".join(
+            parse_log_message(text, timestamp, strip_ansi_escapes=strip_ansi_escapes)
+        )
+        assert "boot complete" in output
+        assert "visible tail" in output
+        assert_only_sgr_controls(output)
+        assert ("\x1b[0;32m" in output) is not strip_ansi_escapes
+
+
+def test_parse_log_message_keeps_sgr_colors() -> None:
+    """SGR color sequences, including 256-color ones, are left untouched."""
+    text = "\x1b[0;32m[I][app:100]: \x1b[38;5;208mwarm\x1b[0m"
+    assert parse_log_message(text, "[08:00:00.000]") == (f"[08:00:00.000]{text}",)
+
+
+@pytest.mark.parametrize("strip_ansi_escapes", [False, True])
+def test_logparser_drops_terminal_controls_across_continuations(
+    strip_ansi_escapes: bool,
+) -> None:
+    """Controls are neither printed nor replayed as the continuation color."""
+    timestamp = "[08:00:00.000]"
+    parser = LogParser(strip_ansi_escapes=strip_ansi_escapes)
+    lines = [
+        parser.parse_line(
+            with_terminal_controls("[I][app:100]: boot complete ", " visible tail"),
+            timestamp,
+        ),
+        parser.parse_line(with_terminal_controls("  detail ", " more"), timestamp),
+    ]
+    replay = LogParser(strip_ansi_escapes=strip_ansi_escapes)
+    replay.parse_line("\x1b[2J\x1b[1;1H[I][app:100]: boot complete", timestamp)
+    lines.append(replay.parse_line("  next line", timestamp))
+
+    output = "\n".join(lines)
+    assert "visible tail" in output
+    assert "more" in output
+    assert lines[-1] == "[08:00:00.000][I][app:100]:   next line"
+    assert_only_sgr_controls(output)

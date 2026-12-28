@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from functools import partial
+import re
 import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -312,6 +313,36 @@ def _make_mock_connection() -> tuple[APIConnection, list[tuple[int, bytes]]]:
 
     connection = MockConnection()
     return connection, packets
+
+
+_SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def with_terminal_controls(before: str, after: str) -> str:
+    """Join ``before`` and ``after`` with screen, clipboard, reset and C1 controls."""
+    return (
+        f"{before}"
+        "\x1b[2J\x1b[1;1H"
+        "\x1b[1A\x1b[2K"
+        "\x1b]52;c;UExBQ0VIT0xERVI=\x07"
+        "\x1b]52;c;UExBQ0VIT0xERVI=\x1b\\"
+        "\x1bc"
+        "\x9b2J"
+        "\x9d52;c;UExBQ0VIT0xERVI=\x9c"
+        "\rhidden\x08"
+        f"{after}"
+    )
+
+
+def assert_only_sgr_controls(text: str) -> None:
+    """Fail if ``text`` contains any control besides SGR color, tab or newline."""
+    residual = _SGR.sub("", text)
+    controls = [
+        (index, f"U+{ord(ch):04X}")
+        for index, ch in enumerate(residual)
+        if (ord(ch) < 0x20 and ch not in "\t\n") or 0x7F <= ord(ch) <= 0x9F
+    ]
+    assert not controls, controls
 
 
 class MockAPINoiseFrameHelper(APINoiseFrameHelper):

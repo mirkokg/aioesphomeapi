@@ -15,6 +15,7 @@ from aioesphomeapi.api_pb2 import (
 )
 from aioesphomeapi.client import APIClient
 from aioesphomeapi.core import APIConnectionError
+from aioesphomeapi.log_parser import parse_log_message
 from aioesphomeapi.log_runner import async_run
 
 if TYPE_CHECKING:
@@ -31,6 +32,8 @@ from aioesphomeapi.model import (
     SensorInfo,
     SensorState,
     SubDeviceInfo,
+    TextSensorInfo,
+    TextSensorState,
     WaterHeaterInfo,
     WaterHeaterMode,
     WaterHeaterState,
@@ -39,6 +42,7 @@ from aioesphomeapi.reconnect_logic import EXPECTED_DISCONNECT_COOLDOWN, Reconnec
 
 from .common import (
     Estr,
+    assert_only_sgr_controls,
     async_fire_time_changed,
     generate_plaintext_packet,
     get_mock_async_zeroconf,
@@ -46,6 +50,7 @@ from .common import (
     send_plaintext_auth_response,
     send_plaintext_hello,
     utcnow,
+    with_terminal_controls,
 )
 
 
@@ -474,6 +479,80 @@ async def test_async_run_state_logs_include_sub_device_names() -> None:
     assert "'Heat Meter DHW' >> 7" in texts[2]
     # Entities of the main device keep their plain name
     assert "'Uptime' >> 60 s" in texts[3]
+
+    await stop()
+
+
+async def test_async_run_state_logs_print_without_terminal_controls() -> None:
+    """Formatted state lines keep only SGR color from entity names and values."""
+    log_messages: list[SubscribeLogsResponse] = []
+    state_callback = None
+
+    cli = MagicMock(spec=APIClient)
+    cli.device_info_and_list_entities = AsyncMock(
+        return_value=(
+            DeviceInfo(
+                devices=[
+                    SubDeviceInfo(device_id=4, name=with_terminal_controls("Node", ""))
+                ]
+            ),
+            [
+                SensorInfo(
+                    key=1,
+                    device_id=4,
+                    name=with_terminal_controls("Probe", " name"),
+                    unit_of_measurement=with_terminal_controls("UNIT", ""),
+                ),
+                TextSensorInfo(
+                    key=2, device_id=4, name=with_terminal_controls("Status", "")
+                ),
+            ],
+            [],
+        )
+    )
+
+    def capture_subscribe_states(cb: object) -> None:
+        nonlocal state_callback
+        state_callback = cb
+
+    cli.subscribe_states = capture_subscribe_states
+
+    on_connect_callback = None
+
+    class MockReconnectLogic(ReconnectLogic):
+        def __init__(self, *, on_connect, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal on_connect_callback
+            on_connect_callback = on_connect
+
+        async def start(self) -> None:
+            await on_connect_callback()
+
+        async def stop(self) -> None:
+            pass
+
+    with patch("aioesphomeapi.log_runner.ReconnectLogic", MockReconnectLogic):
+        stop = await async_run(cli, log_messages.append, subscribe_states=True)
+
+    assert state_callback is not None
+    states = [
+        SensorState(key=1, device_id=4, state=22.5),
+        TextSensorState(
+            key=2, device_id=4, state=with_terminal_controls("VALUE", " end")
+        ),
+    ]
+    # First state per entity is skipped (initial dump)
+    for state in (*states, *states):
+        state_callback(state)
+    assert len(log_messages) == 2
+
+    printed = "\n".join(
+        line
+        for msg in log_messages
+        for line in parse_log_message(msg.message.decode(), "[08:00:00.000]")
+    )
+    for text in ("Node", "Probe", "UNIT", "Status", "VALUE"):
+        assert text in printed
+    assert_only_sgr_controls(printed)
 
     await stop()
 
