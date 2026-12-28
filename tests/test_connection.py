@@ -831,6 +831,22 @@ async def test_plaintext_hello_caps_oversize_mismatched_name(
     assert conn.is_connected is False
 
 
+async def test_plaintext_hello_empty_name_rejected_with_expected_name(
+    plaintext_connect_task_expected_name: tuple[
+        APIConnection, asyncio.Transport, APIPlaintextFrameHelper, asyncio.Task
+    ],
+) -> None:
+    conn, _transport, protocol, connect_task = plaintext_connect_task_expected_name
+
+    _send_plaintext_hello_with(protocol, name="")
+
+    with pytest.raises(BadNameAPIError) as exc_info:
+        await connect_task
+
+    assert exc_info.value.received_name == ""
+    assert conn.is_connected is False
+
+
 async def test_plaintext_hello_sanitizes_matched_name_and_server_info(
     plaintext_connect_task_with_login: tuple[
         APIConnection, asyncio.Transport, APIPlaintextFrameHelper, asyncio.Task

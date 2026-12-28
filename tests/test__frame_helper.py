@@ -377,6 +377,42 @@ async def test_noise_incorrect_mac():
     assert exc_info.value.received_mac == "244cab06499c"
 
 
+@pytest.mark.parametrize(
+    ("server_hello", "expected_name", "expected_mac", "error"),
+    [
+        (b"\x01", "servicetest", None, BadNameAPIError),
+        (b"\x01", "servicetest", "aabbccddeeff", BadNameAPIError),
+        (b"\x01\x00", "servicetest", None, BadNameAPIError),
+        (b"\x01servicetest", "servicetest", None, BadNameAPIError),
+        (b"\x01", None, "aabbccddeeff", BadMACAddressAPIError),
+        (b"\x01servicetest\x00", "servicetest", "aabbccddeeff", BadMACAddressAPIError),
+        (b"\x01servicetest\x00\x00", None, "aabbccddeeff", BadMACAddressAPIError),
+    ],
+)
+async def test_noise_hello_missing_name_or_mac(
+    server_hello: bytes,
+    expected_name: str | None,
+    expected_mac: str | None,
+    error: type[APIConnectionError],
+) -> None:
+    """Test an omitted name or MAC in the server hello does not satisfy the pin."""
+    connection, _ = _make_mock_connection()
+    helper = MockAPINoiseFrameHelper(
+        connection=connection,
+        noise_psk="QRTIErOb/fcE9Ukd/5qA3RGYMn0Y+p06U58SCtOXvPc=",
+        expected_name=expected_name,
+        client_info="my client",
+        log_name="test",
+        expected_mac=expected_mac,
+    )
+
+    mock_data_received(helper, _make_noise_hello_pkt(server_hello))
+
+    assert helper.ready_future.done()
+    with pytest.raises(error):
+        await helper.ready_future
+
+
 async def test_noise_mac_in_exception():
     """Test the mac is in the exception when the key is wrong if available."""
     outgoing_packets = [
