@@ -148,6 +148,7 @@ from aioesphomeapi.client_base import (
 )
 from aioesphomeapi.core import (
     APIConnectionError,
+    BadNameAPIError,
     BluetoothConnectionParamsAPIError,
     BluetoothGATTAPIError,
     ConnectionNotEstablishedAPIError,
@@ -731,6 +732,40 @@ async def test_update_checks_answered_before_the_hello(
     await client.disconnect(force=True)
 
 
+async def test_update_check_not_answered_for_a_rejected_name(
+    resolve_host: AsyncMock,
+    aiohappyeyeballs_start_connection: MagicMock,
+) -> None:
+    loop = asyncio.get_running_loop()
+    transport = MagicMock()
+    connected = asyncio.Event()
+    client = APIClient(
+        address="mydevice.local", port=6052, password=None, expected_name="mydevice"
+    )
+    client._params.client_features = ClientFeature.UPDATE_CHECKS
+    answer = AsyncMock(return_value=(UpdateCheckResultRequest(), ""))
+    with (
+        patch.object(
+            loop,
+            "create_connection",
+            side_effect=partial(_create_mock_transport_protocol, transport, connected),
+        ),
+        patch("aioesphomeapi.client.APIConnection", PatchableAPIConnection),
+        patch("aioesphomeapi.client.answer_update_check", answer),
+    ):
+        connect_task = asyncio.create_task(connect_client(client, login=False))
+        await connected.wait()
+        client._connection._frame_helper.data_received(
+            generate_plaintext_packet(_update_check_request())
+            + generate_plaintext_packet(
+                HelloResponse(api_version_major=1, api_version_minor=21, name="other")
+            )
+        )
+        with pytest.raises(BadNameAPIError):
+            await connect_task
+    answer.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     ("send_error", "want_summary"),
     [
@@ -893,6 +928,7 @@ async def test_reconnect_does_not_lift_the_download_cap() -> None:
     def connect() -> MagicMock:
         client._connection = None
         connection = client._create_connection(None, True)
+        connection.is_connected = True
         connection.send_message = send = MagicMock()
         return send
 

@@ -548,6 +548,7 @@ class APIClient(APIClientBase):
         )
         if received_name := self._connection.received_name:
             self._set_name_from_device(received_name)
+        self._start_held_update_checks(self._connection)
 
     async def _execute_connection_coro(self, coro: Awaitable[None]) -> None:
         """Execute a coroutine and reset the _connection if it fails."""
@@ -2370,6 +2371,21 @@ class APIClient(APIClientBase):
         self, connection: APIConnection, checks: UpdateChecks, msg: UpdateCheckRequest
     ) -> None:
         checks.asked(msg.key, msg.device_id, msg.request_id)
+        # Nothing is downloaded for a device until its hello, and name, are accepted
+        if not connection.is_connected:
+            if not checks.hold(msg):
+                self._send_update_check_reply(connection, checks, msg, None)
+            return
+        self._start_update_check(connection, checks, msg)
+
+    def _start_held_update_checks(self, connection: APIConnection) -> None:
+        checks = self._update_checks
+        for msg in checks.release():
+            self._start_update_check(connection, checks, msg)
+
+    def _start_update_check(
+        self, connection: APIConnection, checks: UpdateChecks, msg: UpdateCheckRequest
+    ) -> None:
         if not checks.start(msg.manifest_url):
             # The device downloads the manifest itself; a warning once per connection
             _LOGGER.log(

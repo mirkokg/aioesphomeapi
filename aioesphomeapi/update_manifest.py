@@ -5,9 +5,13 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import errno
 from functools import cache, partial
+import inspect
+import ipaddress
 import json
 import logging
+import socket
 import threading
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 from urllib.parse import urlsplit, urlunsplit
@@ -17,6 +21,7 @@ from .api_pb2 import UpdateCheckResultRequest  # type: ignore[attr-defined]
 from .util import create_eager_task
 
 if TYPE_CHECKING:
+    from aiohappyeyeballs import AddrInfoType
     from aiohttp import ClientResponse
 
     from .api_pb2 import UpdateCheckRequest  # type: ignore[attr-defined]
@@ -85,7 +90,14 @@ _in_flight: dict[
 class UpdateChecks:
     """The update checks of one connection: the ones running, and their answers."""
 
-    __slots__ = ("_answers", "_capped", "_latest", "_pending", "_pending_count")
+    __slots__ = (
+        "_answers",
+        "_capped",
+        "_held",
+        "_latest",
+        "_pending",
+        "_pending_count",
+    )
 
     def __init__(self) -> None:
         # (key, device_id) -> (latest_version, release_summary)
@@ -95,6 +107,20 @@ class UpdateChecks:
         self._pending: dict[str, int] = {}  # manifest URL -> checks running
         self._pending_count = 0
         self._capped = False
+        # Checks asked before the connection was established, started once it is
+        self._held: list[UpdateCheckRequest] = []
+
+    def hold(self, request: UpdateCheckRequest) -> bool:
+        """Keep a check until the connection is established, or return False when full."""
+        if len(self._held) >= MAX_PENDING_CHECKS:
+            return False
+        self._held.append(request)
+        return True
+
+    def release(self) -> list[UpdateCheckRequest]:
+        """Return the checks held, oldest first, and hold no more."""
+        held, self._held = self._held, []
+        return held
 
     def asked(self, key: int, device_id: int, request_id: int) -> None:
         """Note the newest check asked for an entity; only its answer is kept."""
@@ -163,7 +189,7 @@ class UpdateChecks:
 def aiohttp_available() -> bool:
     """Return whether aiohttp, which downloads the manifests, can be imported."""
     try:
-        import aiohttp  # noqa: F401, PLC0415
+        import aiohttp  # noqa: PLC0415
     except ImportError as err:
         # Not installed is normal; installed but broken is worth seeing
         missing = isinstance(err, ModuleNotFoundError) and err.name == "aiohttp"
@@ -171,6 +197,13 @@ def aiohttp_available() -> bool:
             logging.DEBUG if missing else logging.WARNING,
             "Update checks are off, aiohttp cannot be imported: %s",
             err,
+        )
+        return False
+    # Needed to refuse connections to addresses that are not public
+    if "socket_factory" not in inspect.signature(aiohttp.TCPConnector).parameters:
+        _LOGGER.warning(
+            "Update checks are off, aiohttp %s has no TCPConnector socket_factory",
+            aiohttp.__version__,
         )
         return False
     return True
@@ -280,8 +313,12 @@ async def _download_manifest(
     if last_modified is not None:
         headers["If-Modified-Since"] = last_modified
     timeout = aiohttp.ClientTimeout(total=FETCH_TIMEOUT)
+    # Every connection, redirects included, goes through _public_socket
+    connector = aiohttp.TCPConnector(socket_factory=_public_socket)
     async with (
-        aiohttp.ClientSession(timeout=timeout, auto_decompress=False) as session,
+        aiohttp.ClientSession(
+            connector=connector, timeout=timeout, auto_decompress=False
+        ) as session,
         session.get(url, headers=headers) as resp,
     ):
         # A redirect may lead elsewhere next time, where the same validators could match
@@ -326,6 +363,25 @@ async def _read_body(resp: ClientResponse) -> bytearray:
             msg = f"manifest is larger than {MAX_MANIFEST_BYTES} bytes"
             raise ValueError(msg)
     return body
+
+
+def _is_public_address(host: str) -> bool:
+    """Return whether host is an IP address a manifest may be downloaded from."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved)
+
+
+def _public_socket(addr_info: AddrInfoType) -> socket.socket:
+    """Return a socket to connect to addr_info, refusing an address that is not public."""
+    family, type_, proto, _, address = addr_info
+    if not _is_public_address(address[0]):
+        raise OSError(errno.EACCES, f"{address[0]} is not a public address")
+    return socket.socket(family, type_, proto)
 
 
 def _is_text(value: Any) -> TypeGuard[str]:
