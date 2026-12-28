@@ -19,7 +19,7 @@ from aioesphomeapi.api_pb2 import UpdateCheckRequest, UpdateCheckResultRequest  
 from aioesphomeapi.update_manifest import answer_update_check
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 URL = "https://example.invalid/manifest.json"
 MANIFEST = {
@@ -74,6 +74,18 @@ def _answer(**kwargs: Any) -> UpdateCheckResultRequest:
     }
     values.update(kwargs)
     return UpdateCheckResultRequest(**values)
+
+
+@pytest.fixture
+def local_server_allowed() -> Iterator[None]:
+    """Let downloads reach a test server on 127.0.0.1, which is not a public address."""
+    public = update_manifest._is_public_address
+    with patch.object(
+        update_manifest,
+        "_is_public_address",
+        lambda host: host == "127.0.0.1" or public(host),
+    ):
+        yield
 
 
 def _gated_download(manifest: Any = MANIFEST) -> tuple[asyncio.Event, AsyncMock]:
@@ -338,6 +350,7 @@ async def test_oldest_manifest_is_evicted() -> None:
     assert list(update_manifest._manifest_cache) == [other]
 
 
+@pytest.mark.usefixtures("local_server_allowed")
 async def test_download_manifest() -> None:
     body = json.dumps(MANIFEST).encode()
 
@@ -746,6 +759,7 @@ async def test_too_large_for_the_device_warns_once(
     assert caplog.text.count(text) == 2
 
 
+@pytest.mark.usefixtures("local_server_allowed")
 async def test_not_modified_but_no_longer_to_be_stored() -> None:
     body = json.dumps(MANIFEST).encode()
     no_store = False
@@ -768,3 +782,102 @@ async def test_not_modified_but_no_longer_to_be_stored() -> None:
     assert reply is not None
     assert reply.latest_version == "2.0.0"
     assert url not in update_manifest._manifest_cache
+
+
+@pytest.mark.parametrize(
+    ("host", "public"),
+    [
+        ("93.184.215.14", True),
+        ("2606:2800:21f:cb07:6820:80da:af6b:8b2c", True),
+        ("127.0.0.1", False),
+        ("0.0.0.0", False),  # noqa: S104
+        ("10.1.2.3", False),
+        ("172.16.9.9", False),
+        ("192.168.5.5", False),
+        ("100.64.0.1", False),
+        ("169.254.169.254", False),
+        ("224.0.0.1", False),
+        ("240.0.0.1", False),
+        ("::1", False),
+        ("::", False),
+        ("fe80::1", False),
+        ("fd00::1", False),
+        ("ff02::1", False),
+        ("::ffff:127.0.0.1", False),
+        ("::ffff:10.1.2.3", False),
+        ("example.invalid", False),
+    ],
+)
+def test_is_public_address(host: str, public: bool) -> None:
+    assert update_manifest._is_public_address(host) is public
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:{port}/manifest.json",
+        "https://127.0.0.1:{port}/manifest.json",
+        "http://localhost:{port}/manifest.json",
+        "http://0.0.0.0:{port}/manifest.json",
+        "http://[::ffff:127.0.0.1]:{port}/manifest.json",
+        "http://10.1.2.3/manifest.json",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[fe80::1]/manifest.json",
+        "http://[ff02::1]/manifest.json",
+        "http://[::ffff:10.1.2.3]/manifest.json",
+    ],
+)
+async def test_manifest_not_downloaded_from_a_local_address(
+    url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    requests: list[str] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        requests.append(request.path)
+        return web.json_response(MANIFEST)
+
+    app = web.Application()
+    app.router.add_get("/{name}", handler)
+    async with TestServer(app) as server:
+        request = _check(manifest_url=url.format(port=server.port))
+        assert await answer_update_check(request) == NO_ANSWER
+    assert requests == []
+    assert "is not a public address" in caplog.text
+
+
+@pytest.mark.usefixtures("local_server_allowed")
+async def test_redirect_to_a_local_address_not_followed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    requests: list[str] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        requests.append(request.path)
+        if request.path == "/redirect.json":
+            location = f"http://[::ffff:127.0.0.1]:{request.url.port}/manifest.json"
+            raise web.HTTPFound(location)
+        return web.json_response(MANIFEST)
+
+    app = web.Application()
+    app.router.add_get("/{name}", handler)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/redirect.json"))
+        assert await answer_update_check(_check(manifest_url=url)) == NO_ANSWER
+    assert requests == ["/redirect.json"]
+    assert "is not a public address" in caplog.text
+
+
+def test_aiohttp_without_socket_factory_is_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class TCPConnector:
+        def __init__(self, *, ssl: bool = True) -> None:
+            pass
+
+    update_manifest.aiohttp_available.cache_clear()
+    try:
+        with patch.object(aiohttp, "TCPConnector", TCPConnector):
+            assert not update_manifest.aiohttp_available()
+    finally:
+        update_manifest.aiohttp_available.cache_clear()
+    assert _levels(caplog) == ["WARNING"]
